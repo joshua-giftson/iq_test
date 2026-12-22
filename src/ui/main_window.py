@@ -2,6 +2,27 @@ import numpy as np
 import pydicom
 from pydicom.pixel_data_handlers.util import apply_voi_lut
 import pyqtgraph as pg
+from pathlib import Path
+
+from ..core.dicom_io import (
+    extract_dicom_metadata,
+    extract_intensity_image,
+    load_dicom,
+    save_modified_dicom,
+    load_dicom_volume,
+    anonymize_and_save_dicom_files, 
+    next_image_set_dir,
+    delete_image_set_dir, 
+    list_image_set_names
+)
+
+from ..core.bradley_terry import (
+    select_uncertainty_pair,
+    evaluate_convergence, 
+    record_pairwise_outcome,
+    compute_bt_scores,
+    load_bt_state_csv
+    )
 
 from pathlib import Path
 from datetime import datetime
@@ -397,135 +418,89 @@ class MainWindow(QMainWindow):
         except Exception as e:
             print(f"Failed to write project action log: {str(e)}")
 
-    def _on_add_images(self):
-        """Allows selecting DICOM files, safely anonymizes PHI tags via pydicom, 
+    def _on_add_images(self):  #refactored
+        """Allows selecting DICOM files, safely anonymizes PHI tags via pydicom,
         saves all files into an auto-incrementing 'Image set X' folder, and logs the action."""
         if not self.is_project_loaded or not self.current_project_path:
             QMessageBox.warning(self, "No Project", "Please create or load a project first.")
             return
 
-        # 1. Choose single or multiple DICOM files
         file_paths, _ = QFileDialog.getOpenFileNames(
             self,
             "Select DICOM Files",
             "",
-            "DICOM Files (*.dcm *.dicom);;All Files (*)"
+            "DICOM Files (*.dcm *.dicom);;All Files (*)",
         )
-
         if not file_paths:
             return
 
         try:
-            # 2. Determine next auto-incrementing 'Image set X' folder name
-            set_idx = 1
-            while True:
-                image_set_dir = self.current_project_path / f"Image set {set_idx}"
-                if not image_set_dir.exists():
-                    break
-                set_idx += 1
+            project_path = Path(self.current_project_path)
+            set_idx, image_set_dir = next_image_set_dir(project_path)
+            saved_count = anonymize_and_save_dicom_files(file_paths, image_set_dir, set_idx)
 
-            image_set_dir.mkdir(parents=True, exist_ok=False)
-
-            # 3. Process, anonymize, and save each file explicitly
-            import pydicom
-
-            # List of standard PHI tags to clear out while keeping technical/machine specs intact
-            phi_tags_to_clear = [
-                "PatientName", "PatientID", "PatientBirthDate", "PatientSex",
-                "PatientAge", "OtherPatientIDs", "OtherPatientNames",
-                "InstitutionName", "InstitutionAddress", "StationName",
-                "ReferringPhysicianName", "OperatorsName", "PhysiciansOfRecord"
-            ]
-
-            saved_count = 0
-            for file_path in file_paths:
-                ds = pydicom.dcmread(file_path)
-                
-                # Clear standard PHI fields if they exist in the dataset
-                for tag in phi_tags_to_clear:
-                    if hasattr(ds, tag):
-                        setattr(ds, tag, "")
-                
-                # Optional: Make sure patient ID/name have generic anonymized placeholders instead of blanks
-                ds.PatientName = "ANONYMOUS"
-                ds.PatientID = f"ANON_{set_idx:03d}_{saved_count+1}"
-
-                # Save the anonymized dataset into the new Image set directory
-                out_path = image_set_dir / Path(file_path).name
-                ds.save_as(out_path)
-                saved_count += 1
-
-            # 4. Log the action in the project's JSON metadata file
-            folder_name = f"Image set {set_idx}"
+            folder_name = image_set_dir.name
             self.log_project_action("IMAGES_ADDED", f"{folder_name} ({saved_count} files)")
 
             QMessageBox.information(
-                self, "Images Added",
-                f"Successfully anonymized and saved {saved_count} file(s) into '{folder_name}'!"
+                self,
+                "Images Added",
+                f"Successfully anonymized and saved {saved_count} file(s) into '{folder_name}'!",
             )
             print(f"Successfully added {saved_count} images to {folder_name}")
 
         except Exception as e:
             QMessageBox.critical(
-                self, "Error",
-                f"Failed to process and save DICOM images:\n{str(e)}"
+                self,
+                "Error",
+                f"Failed to process and save DICOM images:\n{str(e)}",
             )
 
-    def _on_delete_images(self):
+    def _on_delete_images(self):  #refactored
         """Prompts user to select an 'Image set X' folder and deletes it entirely from the active project."""
         if not self.is_project_loaded or not self.current_project_path:
             QMessageBox.warning(self, "No Project", "Please create or load a project first.")
             return
 
-        # 1. Scan the active project directory for 'Image set' folders
-        image_sets = [
-            p.name for p in self.current_project_path.iterdir() 
-            if p.is_dir() and p.name.startswith("Image set")
-        ]
-        
+        project_path = Path(self.current_project_path)
+        image_sets = list_image_set_names(project_path)
+
         if not image_sets:
             QMessageBox.warning(self, "No Image Sets", "No image set folders found in the active project.")
             return
 
-        # 2. Prompt user to choose which set to delete via selection dialog
         selected_set, ok = QInputDialog.getItem(
             self, "Delete Images", "Select image set folder to delete:", image_sets, 0, False
         )
-
         if not ok or not selected_set:
             return
 
-        # 3. Confirmation dialog for safety
         confirm = QMessageBox.question(
-            self, "Confirm Deletion",
+            self,
+            "Confirm Deletion",
             f"Are you sure you want to permanently delete '{selected_set}' and all its files?",
             QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No
+            QMessageBox.No,
         )
-
         if confirm != QMessageBox.Yes:
             return
 
         try:
-            import shutil
-            target_dir = self.current_project_path / selected_set
-            
-            # 4. Remove the entire folder as a whole
-            shutil.rmtree(target_dir)
-
-            # 5. Log the deletion action in the project's JSON metadata file
+            delete_image_set_dir(project_path, selected_set)
             self.log_project_action("IMAGES_DELETED", selected_set)
 
             QMessageBox.information(
-                self, "Images Deleted",
-                f"Successfully deleted '{selected_set}'."
+                self,
+                "Images Deleted",
+                f"Successfully deleted '{selected_set}'.",
             )
             print(f"Successfully deleted image set folder: {selected_set}")
 
         except Exception as e:
             QMessageBox.critical(
-                self, "Error",
-                f"Failed to delete image set folder:\n{str(e)}"
+                self,
+                "Error",
+                f"Failed to delete image set folder:\n{str(e)}",
             )
 
     def _on_metadata_correlate(self):
@@ -905,63 +880,23 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central_widget)
 
     def _load_current_likert_image_set(self):
-        """Loads DICOM slices, applies Rescale Slope/Intercept for correct HU scaling, 
-        applies DICOM Window/Level, and updates UI state."""
-        import pydicom
-        import numpy as np
-
+        """Loads DICOM slices via dicom_io, displays in PyQtGraph, and syncs Likert UI state."""
         current_set_name = self.likert_image_sets[self.likert_current_index]
         set_dir = self.current_project_path / current_set_name
-
-        # Gather DICOM files in this set
-        dcm_files = sorted([f for f in set_dir.iterdir() if f.is_file()])
-        if not dcm_files:
+        if not set_dir.is_dir():
             return
 
-        slices = []
-        window_center = None
-        window_width = None
+        volume, window_center, window_width = load_dicom_volume(set_dir)
+        if volume is not None:
+            # (Frames, Rows, Columns) -> (Frames, Columns, Rows) for pyqtgraph
+            pg_volume = np.transpose(volume, (0, 2, 1))
+            self.likert_image_view.setImage(pg_volume)
 
-        for idx, file_path in enumerate(dcm_files):
-            try:
-                ds = pydicom.dcmread(file_path)
-                if hasattr(ds, "pixel_array"):
-                    # 1. Get Rescale Slope and Intercept (defaults to 1 and 0 if missing)
-                    slope = float(getattr(ds, "RescaleSlope", 1.0))
-                    intercept = float(getattr(ds, "RescaleIntercept", 0.0))
-                    
-                    # Convert raw pixels to physical units (e.g., Hounsfield Units)
-                    img_array = ds.pixel_array.astype(np.float32) * slope + intercept
-                    slices.append(img_array)
-                    
-                    # 2. Capture Window Center and Width from the first slice if available
-                    if idx == 0 and hasattr(ds, "WindowCenter") and hasattr(ds, "WindowWidth"):
-                        wc = ds.WindowCenter
-                        ww = ds.WindowWidth
-                        if isinstance(wc, (list, pydicom.multival.MultiValue)):
-                            wc = wc[0]
-                        if isinstance(ww, (list, pydicom.multival.MultiValue)):
-                            ww = ww[0]
-                        window_center = float(wc)
-                        window_width = float(ww)
-            except Exception:
-                pass
-
-        if slices:
-            volume = np.stack(slices, axis=0) # Shape: (Frames, Rows, Columns)
-            
-            # Transpose spatial dimensions to fix orientation for PyQtGraph
-            volume = np.transpose(volume, (0, 2, 1)) # Shape becomes: (Frames, Columns, Rows)
-            
-            self.likert_image_view.setImage(volume)
-
-            # 3. Apply correct Window/Level using rescaled units
             if window_center is not None and window_width is not None:
-                min_level = window_center - (window_width / 2.0)
-                max_level = window_center + (window_width / 2.0)
-                self.likert_image_view.setLevels(min_level, max_level)
+                half_w = window_width / 2.0
+                self.likert_image_view.setLevels(window_center - half_w, window_center + half_w)
 
-        # Update Info & Progress
+        # Update info & progress
         total = len(self.likert_image_sets)
         self.likert_info_label.setText(
             f"Evaluator: {self.likert_evaluator} | "
@@ -983,10 +918,9 @@ class MainWindow(QMainWindow):
 
         # Button states
         self.likert_prev_btn.setEnabled(self.likert_current_index > 0)
-        if self.likert_current_index == total - 1:
-            self.likert_next_btn.setText("Finish & Save")
-        else:
-            self.likert_next_btn.setText("Next")
+        self.likert_next_btn.setText(
+            "Finish & Save" if self.likert_current_index == total - 1 else "Next"
+        )  #refactored
 
     def _capture_current_likert_rating(self):
         """Captures the selected radio button rating for the current image set."""
@@ -1175,98 +1109,31 @@ class MainWindow(QMainWindow):
         self._build_pairwise_ui()
         self._load_next_pairwise_pair()
 
-    def _init_bradley_terry_state(self):
+    def _init_bradley_terry_state(self):  #refactored
         """Initializes or loads Bradley-Terry win/match matrices, comparison count, and stability state."""
-        import csv
-        
-        n = len(self.pairwise_items)
         self.item_to_idx = {item: i for i, item in enumerate(self.pairwise_items)}
-        
-        # Default priors / fresh session defaults
-        self.bt_wins = [[0.1]*n for _ in range(n)]
-        self.bt_matches = [[0.2]*n for _ in range(n)]
-        for i in range(n):
-            self.bt_wins[i][i] = 0.0
-            self.bt_matches[i][i] = 0.0
 
-        self.bt_comparisons = 0
-        self.bt_previous_ranking = list(self.pairwise_items)
-        self.bt_stable_streak = 0
-
-        # Load from state file if exists
-        if self.pairwise_state_file.exists():
-            try:
-                with open(self.pairwise_state_file, mode='r', newline='', encoding='utf-8') as f:
-                    reader = list(csv.reader(f))
-                if reader:
-                    saved_items = reader[0][1:]
-                    saved_item_to_idx = {item: i for i, item in enumerate(saved_items)}
-                    
-                    wins_raw, matches_raw = [], []
-                    mode = None
-                    for row in reader:
-                        if not row: continue
-                        if row[0] == "COMPARISONS":
-                            self.bt_comparisons = int(row[1])
-                            continue
-                        elif row[0] == "STABLE_STREAK":
-                            self.bt_stable_streak = int(row[1])
-                            continue
-                        elif row[0] == "PREVIOUS_RANKING":
-                            self.bt_previous_ranking = row[1:]
-                            continue
-                        elif row[0] == "WINS_MATRIX": 
-                            mode = "wins"
-                            continue
-                        elif row[0] == "MATCHES_MATRIX": 
-                            mode = "matches"
-                            continue
-                            
-                        if mode == "wins": 
-                            wins_raw.append([float(x) for x in row])
-                        elif mode == "matches": 
-                            matches_raw.append([float(x) for x in row])
-
-                    # Map back to current items if matrices were successfully loaded
-                    if wins_raw and matches_raw:
-                        for i, item_i in enumerate(self.pairwise_items):
-                            if item_i in saved_item_to_idx:
-                                old_i = saved_item_to_idx[item_i]
-                                for j, item_j in enumerate(self.pairwise_items):
-                                    if item_j in saved_item_to_idx:
-                                        old_j = saved_item_to_idx[item_j]
-                                        self.bt_wins[i][j] = wins_raw[old_i][old_j]
-                                        self.bt_matches[i][j] = matches_raw[old_i][old_j]
-            except Exception as e:
-                print(f"Error loading state: {e}")
-
-        # Compute initial scores
-        self._update_bt_scores()
-
-    def _update_bt_scores(self):
-        """Runs iterative maximum likelihood estimation for Bradley-Terry scores (p)."""
-        n = len(self.pairwise_items)
-        self.bt_p = [1.0] * n
-        
-        total_matches = sum(sum(row) for row in self.bt_matches)
-        if total_matches == 0:
-            return
-
-        for _ in range(40):
-            new_p = [0.0] * n
+        try:
+            (
+                self.bt_wins,
+                self.bt_matches,
+                self.bt_comparisons,
+                self.bt_stable_streak,
+                self.bt_previous_ranking,
+            ) = load_bt_state_csv(self.pairwise_state_file, self.pairwise_items)
+        except Exception as e:
+            print(f"Error loading state: {e}")
+            n = len(self.pairwise_items)
+            self.bt_wins = [[0.1] * n for _ in range(n)]
+            self.bt_matches = [[0.2] * n for _ in range(n)]
             for i in range(n):
-                total_wins_i = sum(self.bt_wins[i])
-                denominator = 0.0
-                for j in range(n):
-                    if i != j and self.bt_matches[i][j] > 0:
-                        denominator += self.bt_matches[i][j] / max(self.bt_p[i] + self.bt_p[j], 1e-9)
-                if denominator > 0:
-                    new_p[i] = total_wins_i / denominator
-                else:
-                    new_p[i] = self.bt_p[i]
-            norm = sum(new_p)
-            if norm > 0:
-                self.bt_p = [max(val / norm, 1e-6) for val in new_p]
+                self.bt_wins[i][i] = 0.0
+                self.bt_matches[i][i] = 0.0
+            self.bt_comparisons = 0
+            self.bt_stable_streak = 0
+            self.bt_previous_ranking = list(self.pairwise_items)
+
+        self.bt_p = compute_bt_scores(self.bt_wins, self.bt_matches)
 
     def _build_pairwise_ui(self):
         """Constructs the side-by-side DICOM viewing window layout with bottom choice panel and keyboard shortcuts."""
@@ -1373,143 +1240,91 @@ class MainWindow(QMainWindow):
         self.shortcut_q = QShortcut(QKeySequence("q"), self)
         self.shortcut_q.activated.connect(self._save_and_exit_pairwise)
 
-    def _load_next_pairwise_pair(self):
+    def _load_next_pairwise_pair(self):  #refactored
         """Picks the next pair using uncertainty-weighted priority pairing and loads them into viewers."""
-        import random
-        import numpy as np
-        import pydicom
-
         items = self.pairwise_items
         n = len(items)
-        bt_scores = {items[i]: self.bt_p[i] for i in range(n)}
-        match_counts = {items[i]: sum(self.bt_matches[i]) for i in range(n)}
+        if n < 2:
+            return
 
-        # Uncertainty-weighted pairing logic
-        sorted_items = sorted(items, key=lambda x: bt_scores[x], reverse=True)
-        weights = [1.0 / (match_counts[item] + 1.0) for item in sorted_items]
-        total_weight = sum(weights)
-        probabilities = [w / total_weight for w in weights]
-        
-        item1 = random.choices(sorted_items, weights=probabilities, k=1)[0]
-        idx1 = sorted_items.index(item1)
-        
-        window = 2
-        low_bound = max(0, idx1 - window)
-        high_bound = min(n - 1, idx1 + window)
-        neighbors = [sorted_items[i] for i in range(low_bound, high_bound + 1) if sorted_items[i] != item1]
-        if not neighbors:
-            neighbors = [item for item in sorted_items if item != item1]
-            
-        item2 = random.choice(neighbors)
+        match_counts = [sum(self.bt_matches[i]) for i in range(n)]
+        pair = select_uncertainty_pair(
+            items=items,
+            scores=self.bt_p,
+            match_counts=match_counts,
+            window=2,
+        )
+        if pair is None:
+            return
 
+        item1, item2 = pair
         self.current_pair = (item1, item2)
 
-        # Load DICOM volume for item1 into viewer1
         self._load_dicom_into_viewer(item1, self.viewer1)
-        # Load DICOM volume for item2 into viewer2
         self._load_dicom_into_viewer(item2, self.viewer2)
 
         self.pairwise_label1.setText(f"[1] {item1}")
         self.pairwise_label2.setText(f"[2] {item2}")
         self.pairwise_info_label.setText(
             f"Evaluator: {self.pairwise_evaluator} | Comparisons: {self.bt_comparisons}"
-        )
+        ) #refactored
 
-    def _load_dicom_into_viewer(self, set_name, viewer):
+    def _load_dicom_into_viewer(self, set_name, viewer):  #refactored
         """Helper to load and render DICOM volume slices with Hounsfield Units & W/L."""
-        import pydicom
-        import numpy as np
-
         set_dir = self.current_project_path / set_name
-        dcm_files = sorted([f for f in set_dir.iterdir() if f.is_file()])
-        if not dcm_files:
+        if not set_dir.is_dir():
             return
 
-        slices = []
-        window_center, window_width = None, None
+        volume, window_center, window_width = load_dicom_volume(set_dir)
+        if volume is None:
+            return
 
-        for idx, file_path in enumerate(dcm_files):
-            try:
-                ds = pydicom.dcmread(file_path)
-                if hasattr(ds, "pixel_array"):
-                    slope = float(getattr(ds, "RescaleSlope", 1.0))
-                    intercept = float(getattr(ds, "RescaleIntercept", 0.0))
-                    img_array = ds.pixel_array.astype(np.float32) * slope + intercept
-                    slices.append(img_array)
+        pg_volume = np.transpose(volume, (0, 2, 1))  # Orient for pyqtgraph
+        viewer.setImage(pg_volume)
+        if window_center is not None and window_width is not None:
+            half_w = window_width / 2.0
+            viewer.setLevels(window_center - half_w, window_center + half_w)
 
-                    if idx == 0 and hasattr(ds, "WindowCenter") and hasattr(ds, "WindowWidth"):
-                        wc, ww = ds.WindowCenter, ds.WindowWidth
-                        if isinstance(wc, (list, pydicom.multival.MultiValue)): wc = wc[0]
-                        if isinstance(ww, (list, pydicom.multival.MultiValue)): ww = ww[0]
-                        window_center, window_width = float(wc), float(ww)
-            except Exception:
-                pass
-
-        if slices:
-            volume = np.stack(slices, axis=0)
-            volume = np.transpose(volume, (0, 2, 1)) # Orient for pyqtgraph
-            viewer.setImage(volume)
-            if window_center is not None and window_width is not None:
-                viewer.setLevels(window_center - window_width / 2.0, window_center + window_width / 2.0)
-
-    def _handle_pairwise_choice(self, item1_wins):
+    def _handle_pairwise_choice(self, item1_wins):  #refactored
         """Processes the user's comparison choice, updates Bradley-Terry matrix, saves state, and checks convergence."""
         item1, item2 = self.current_pair
         idx1 = self.item_to_idx[item1]
         idx2 = self.item_to_idx[item2]
 
         self.bt_comparisons += 1
-        self.bt_matches[idx1][idx2] += 1
-        self.bt_matches[idx2][idx1] += 1
+        self.bt_matches, self.bt_wins = record_pairwise_outcome(
+            self.bt_matches, self.bt_wins, idx1, idx2, item1_wins
+        )
 
-        if item1_wins:
-            self.bt_wins[idx1][idx2] += 1
-        else:
-            self.bt_wins[idx2][idx1] += 1
-
-        self._update_bt_scores()
-
-        # Automatically save intermediate state after every choice
+        self.bt_p = compute_bt_scores(self.bt_wins, self.bt_matches)
         self._save_pairwise_state()
 
         n = len(self.pairwise_items)
+        if not getattr(self, "bt_previous_ranking", None):
+            self.bt_previous_ranking = []
 
-        # Ensure previous ranking exists to avoid calculation errors
-        if not hasattr(self, "bt_previous_ranking") or not self.bt_previous_ranking:
-            self.bt_previous_ranking = [self.pairwise_items[i] for i in sorted(range(n), key=lambda x: self.bt_p[x], reverse=True)]
-
-        # Convergence & Stability check every 5 comparisons
         if self.bt_comparisons % 5 == 0:
-            current_ranking = [self.pairwise_items[i] for i in sorted(range(n), key=lambda x: self.bt_p[x], reverse=True)]
-            rho = self._calculate_spearman_rho(self.bt_previous_ranking, current_ranking)
-            
-            min_matches = min(sum(self.bt_matches[i]) for i in range(n))
-            
-            # SAFEGUARD: Define a maximum hard cap (e.g., 15 comparisons per item) to prevent infinite loops from inconsistent data
-            max_comparison_limit = n * 15 
-
-            if (min_matches >= 8 and rho >= 0.88) or (self.bt_comparisons >= max_comparison_limit):
-                self.bt_stable_streak += 1
-                if self.bt_stable_streak >= 3 or self.bt_comparisons >= max_comparison_limit:
-                    reason = "Rankings have thoroughly stabilized!" if self.bt_comparisons < max_comparison_limit else "Maximum comparison limit reached."
-                    QMessageBox.information(self, "Convergence Achieved", reason)
-                    self._finalize_pairwise_results()
-                    return
-            else:
-                self.bt_stable_streak = 0
+            should_stop, reason, new_streak, current_ranking, _rho = evaluate_convergence(
+                items=self.pairwise_items,
+                scores=self.bt_p,
+                matches=self.bt_matches,
+                previous_ranking=self.bt_previous_ranking,
+                comparisons=self.bt_comparisons,
+                stable_streak=getattr(self, "bt_stable_streak", 0),
+                min_matches_required=8,
+                rho_threshold=0.88,
+                streak_required=3,
+                max_per_item=15,
+            )
+            self.bt_stable_streak = new_streak
             self.bt_previous_ranking = current_ranking
 
-        # Load next pair
-        self._load_next_pairwise_pair()
+            if should_stop:
+                QMessageBox.information(self, "Convergence Achieved", reason)
+                self._finalize_pairwise_results()
+                return
 
-    def _calculate_spearman_rho(self, ranking_old, ranking_new):
-        """Calculates rank correlation between successive iterations."""
-        n = len(ranking_new)
-        if n <= 1: return 1.0
-        old_ranks = {item: idx for idx, item in enumerate(ranking_old)}
-        new_ranks = {item: idx for idx, item in enumerate(ranking_new)}
-        d_squared_sum = sum((old_ranks[item] - new_ranks[item]) ** 2 for item in ranking_new)
-        return 1 - (6 * d_squared_sum) / (n * (n**2 - 1))
+        self._load_next_pairwise_pair()
 
     def _save_pairwise_state(self):
         """Saves current sorting state, matrices, comparison count, and stability streak to CSV."""
@@ -1607,7 +1422,6 @@ class MainWindow(QMainWindow):
 
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Failed to save results:\n{str(e)}")
-
 
     def _reset_main_window_view(self):
         """Restores the clean, centered active project dashboard view."""

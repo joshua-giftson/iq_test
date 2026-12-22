@@ -657,8 +657,6 @@ class MainWindow(QMainWindow):
                 f"Failed during meta-data correlation process:\n{str(e)}"
             )
 
-
-
     def _on_likert_rating(self):
         """Initializes the Likert rating workflow, presenting randomized image sets, 
         interactive DICOM viewing, and scale rating controls in the main window."""
@@ -1092,7 +1090,6 @@ class MainWindow(QMainWindow):
                 f"Failed to save Likert results:\n{str(e)}"
             )
     
-
     def _on_pairwise_comparison(self):
         """Initializes the Pair-wise Comparison workflow with robust path handling."""
         from pathlib import Path
@@ -1455,7 +1452,6 @@ class MainWindow(QMainWindow):
             if window_center is not None and window_width is not None:
                 viewer.setLevels(window_center - window_width / 2.0, window_center + window_width / 2.0)
 
-
     def _handle_pairwise_choice(self, item1_wins):
         """Processes the user's comparison choice, updates Bradley-Terry matrix, saves state, and checks convergence."""
         item1, item2 = self.current_pair
@@ -1476,17 +1472,27 @@ class MainWindow(QMainWindow):
         # Automatically save intermediate state after every choice
         self._save_pairwise_state()
 
+        n = len(self.pairwise_items)
+
+        # Ensure previous ranking exists to avoid calculation errors
+        if not hasattr(self, "bt_previous_ranking") or not self.bt_previous_ranking:
+            self.bt_previous_ranking = [self.pairwise_items[i] for i in sorted(range(n), key=lambda x: self.bt_p[x], reverse=True)]
+
         # Convergence & Stability check every 5 comparisons
         if self.bt_comparisons % 5 == 0:
-            n = len(self.pairwise_items)
             current_ranking = [self.pairwise_items[i] for i in sorted(range(n), key=lambda x: self.bt_p[x], reverse=True)]
             rho = self._calculate_spearman_rho(self.bt_previous_ranking, current_ranking)
             
             min_matches = min(sum(self.bt_matches[i]) for i in range(n))
-            if min_matches >= 8 and rho >= 0.88:
+            
+            # SAFEGUARD: Define a maximum hard cap (e.g., 15 comparisons per item) to prevent infinite loops from inconsistent data
+            max_comparison_limit = n * 15 
+
+            if (min_matches >= 8 and rho >= 0.88) or (self.bt_comparisons >= max_comparison_limit):
                 self.bt_stable_streak += 1
-                if self.bt_stable_streak >= 3:
-                    QMessageBox.information(self, "Convergence Achieved", "Rankings have thoroughly stabilized!")
+                if self.bt_stable_streak >= 3 or self.bt_comparisons >= max_comparison_limit:
+                    reason = "Rankings have thoroughly stabilized!" if self.bt_comparisons < max_comparison_limit else "Maximum comparison limit reached."
+                    QMessageBox.information(self, "Convergence Achieved", reason)
                     self._finalize_pairwise_results()
                     return
             else:
